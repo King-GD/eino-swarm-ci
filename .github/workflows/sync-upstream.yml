@@ -1,0 +1,148 @@
+name: Sync upstream
+
+# Every fifteen minutes, offset from the hour so the job does not compete with
+# GitHub's busiest schedule slots. A manual dispatch runs the same job.
+on:
+  schedule:
+    - cron: '5,20,35,50 * * * *'
+  workflow_dispatch:
+
+# Reading this repository is all the workflow token needs. The product push
+# uses the dedicated ORIGIN_SYNC_KEY deploy key instead.
+permissions:
+  contents: read
+
+# Serialize every sync. A queued run waits for the active one instead of
+# cancelling it, so a push is never abandoned between the ref update and the
+# verification that follows.
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync-main:
+    name: sync-main
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      origin_sha: ${{ steps.receipt.outputs.origin_sha }}
+      upstream_sha: ${{ steps.receipt.outputs.upstream_sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # The private key is written by a shell builtin with a 0077 umask and is
+      # only referenced by path. GitHub's official SSH host keys come from
+      # https://api.github.com/meta over HTTPS; host verification stays strict.
+      # The file is removed whether the sync succeeds or fails.
+      - name: Install the deploy key and GitHub SSH host keys
+        env:
+          ORIGIN_SYNC_KEY: ${{ secrets.ORIGIN_SYNC_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          ssh_dir="$RUNNER_TEMP/sync-ssh"
+          test -n "$ORIGIN_SYNC_KEY"
+          install -d -m 700 "$ssh_dir"
+          printf '%s\n' "$ORIGIN_SYNC_KEY" > "$ssh_dir/origin_sync_key"
+          test -s "$ssh_dir/origin_sync_key"
+          curl -fsSL --retry 3 --retry-delay 2 https://api.github.com/meta -o "$RUNNER_TEMP/github-meta.json"
+          python3 - "$RUNNER_TEMP/github-meta.json" "$ssh_dir/known_hosts" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], "r", encoding="utf-8") as handle:
+              meta = json.load(handle)
+          keys = meta.get("ssh_keys")
+          if not isinstance(keys, list) or not keys:
+              raise SystemExit("api.github.com/meta returned no ssh_keys")
+          lines = []
+          for key in keys:
+              if not isinstance(key, str):
+                  continue
+              if not key.startswith(("ssh-ed25519 ", "ssh-rsa ", "ecdsa-sha2-")):
+                  continue
+              lines.append("github.com " + key)
+          if not any(line.startswith("github.com ssh-ed25519 ") for line in lines):
+              raise SystemExit("api.github.com/meta returned no Ed25519 key")
+          with open(sys.argv[2], "w", encoding="utf-8") as handle:
+              handle.write("\n".join(lines) + "\n")
+          PY
+          {
+            echo "GIT_SSH_COMMAND=ssh -i $ssh_dir/origin_sync_key -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$ssh_dir/known_hosts"
+          } >> "$GITHUB_ENV"
+
+      # Public HTTPS URLs fetch both repositories; only the push uses the
+      # deploy key. sync_upstream.py treats product checkouts as data: it uses
+      # a fresh bare repository, merge plumbing and commit-tree, so no product
+      # code, hook or filter can run in this privileged job.
+      - name: Sync upstream main
+        id: receipt
+        env:
+          ORIGIN_URL: https://github.com/King-GD/eino-swarm.git
+          ORIGIN_PUSH_URL: git@github.com:King-GD/eino-swarm.git
+          UPSTREAM_URL: https://github.com/LubyRuffy/eino-swarm.git
+        run: |
+          set -euo pipefail
+          python3 sync_upstream.py \
+            --origin-url "$ORIGIN_URL" \
+            --push-url "$ORIGIN_PUSH_URL" \
+            --upstream-url "$UPSTREAM_URL" \
+            --allowlist allowlist.txt \
+            --workdir "$RUNNER_TEMP/sync-work" \
+            --receipt "$RUNNER_TEMP/sync-receipt.json"
+          python3 - "$RUNNER_TEMP/sync-receipt.json" <<'PY'
+          import json
+          import os
+          import sys
+
+          with open(sys.argv[1], "r", encoding="utf-8") as handle:
+              receipt = json.load(handle)
+          if receipt.get("verified") is not True:
+              raise SystemExit("receipt is not verified")
+          for name in ("origin_sha", "upstream_sha"):
+              value = receipt.get(name)
+              if not isinstance(value, str) or len(value) != 40:
+                  raise SystemExit("receipt field %s is not a commit SHA" % name)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+              handle.write("origin_sha=%s\n" % receipt["origin_sha"])
+              handle.write("upstream_sha=%s\n" % receipt["upstream_sha"])
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as handle:
+              handle.write("## sync-main verified\n\n")
+              handle.write("```json\n%s\n```\n" % json.dumps(receipt, indent=2, sort_keys=True))
+          PY
+
+      - name: Remove the deploy key
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/sync-ssh"
+
+  # The job name is the public, machine-readable receipt that the product CI
+  # gate reads through the Actions jobs API: `sync-receipt <origin> <upstream>`.
+  # It only runs after sync-main succeeded, so a failed sync publishes nothing.
+  sync-receipt:
+    name: sync-receipt ${{ needs.sync-main.outputs.origin_sha }} ${{ needs.sync-main.outputs.upstream_sha }}
+    needs: sync-main
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Log the verified receipt
+        env:
+          ORIGIN_SHA: ${{ needs.sync-main.outputs.origin_sha }}
+          UPSTREAM_SHA: ${{ needs.sync-main.outputs.upstream_sha }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+
+          receipt = {
+              "verified": True,
+              "origin_sha": os.environ["ORIGIN_SHA"],
+              "upstream_sha": os.environ["UPSTREAM_SHA"],
+          }
+          encoded = json.dumps(receipt, sort_keys=True)
+          print(encoded)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as handle:
+              handle.write("```json\n%s\n```\n" % encoded)
+          PY

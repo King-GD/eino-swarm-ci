@@ -1,0 +1,7 @@
+# Exact repository-relative paths that may differ from upstream on the fork's
+# main. Every entry is a fork-only CI file owned by this repository's workflow.
+# Anything else in the candidate tree is a refusal. Keep this list in sync with
+# the product CI change that introduces or renames a fork-only path.
+.github/ci/go-race.py
+.github/workflows/pr-verify.md
+.github/workflows/pr-verify.yml
