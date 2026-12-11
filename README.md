@@ -96,11 +96,14 @@ repository for that reason.
    `sync-receipt <origin> <upstream>` job are green. The first run may
    fast-forward the fork to upstream or merge a fork overlay.
 
-The SSH host keys are fetched from `https://api.github.com/meta` over HTTPS on
-each run and written to a private known-hosts file; host verification is
-`StrictHostKeyChecking=yes`. The private key is written with umask `0077`,
-referenced only by path through `GIT_SSH_COMMAND`, and removed in an `always()`
-step.
+The workflow installs GitHub.com's published SSH host keys from
+[`.github/github_known_hosts`](.github/github_known_hosts). SSH uses this file
+with `StrictHostKeyChecking=yes`. When GitHub rotates a host key, update the
+corresponding entry and compare the output of
+`ssh-keygen -E sha256 -lf .github/github_known_hosts` with the
+[official SSH key fingerprints](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints)
+before merging. The private key is written with umask `0077`, referenced only
+by path through `GIT_SSH_COMMAND`, and removed in an `always()` step.
 
 ## Security model
 
